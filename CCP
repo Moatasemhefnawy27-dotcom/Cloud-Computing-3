@@ -1,0 +1,374 @@
+fastapi
+uvicorn
+pandas
+sqlalchemy
+aiohttp
+python-multipart
+requests
+python-dateutil
+# etl.py
+# Simple ETL: reads CSV files from ./data, normalizes columns and writes matches to SQLite.
+
+import os
+import glob
+import pandas as pd
+from sqlalchemy import create_engine
+from dateutil import parser
+
+DATA_DIR = "data"
+DB_URL = "sqlite:///football_stats.db"
+ENGINE = create_engine(DB_URL, connect_args={"check_same_thread": False})
+
+COMMON_COLS = {
+    # map common CSV column names to our normalized names
+    "Date": "date",
+    "HomeTeam": "home",
+    "AwayTeam": "away",
+    "FTHG": "fthg",
+    "FTAG": "ftag",
+    "FTR": "ftr",
+    "HomeGoals": "fthg",
+    "AwayGoals": "ftag",
+    "Home": "home",
+    "Away": "away",
+    "HTHG": "hthg",
+    "HTAG": "htag",
+    # add more mappings if you know other column names
+}
+
+NORMAL_COLS = ["season", "date", "home", "away", "fthg", "ftag", "ftr"]
+
+def normalize_columns(df):
+    df = df.copy()
+    rename_map = {}
+    for col in df.columns:
+        if col in COMMON_COLS:
+            rename_map[col] = COMMON_COLS[col]
+    df = df.rename(columns=rename_map)
+    # ensure necessary columns exist
+    for c in ["date", "home", "away", "fthg", "ftag"]:
+        if c not in df.columns:
+            df[c] = None
+    return df
+
+def parse_date(value):
+    if pd.isna(value):
+        return None
+    try:
+        dt = parser.parse(str(value), dayfirst=True)
+        return dt.date().isoformat()
+    except Exception:
+        return None
+
+def load_csvs_to_db(season_label=None):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    csv_files = glob.glob(os.path.join(DATA_DIR, "*.csv"))
+    if not csv_files:
+        print("No CSV files found in ./data. Place your CSVs there and re-run.")
+        return
+
+    all_rows = []
+    for path in sorted(csv_files):
+        print("Processing", path)
+        df = pd.read_csv(path, low_memory=False)
+        df = normalize_columns(df)
+        if season_label is None:
+            # attempt to infer season from filename like "E0_2000.csv" or "2000-01.csv"
+            fname = os.path.basename(path)
+            season_label = fname.split(".")[0]
+        df["season"] = season_label
+        # normalize date
+        df["date"] = df["date"].apply(parse_date)
+        # ensure numeric goals
+        df["fthg"] = pd.to_numeric(df["fthg"], errors="coerce").fillna(-1).astype(int)
+        df["ftag"] = pd.to_numeric(df["ftag"], errors="coerce").fillna(-1).astype(int)
+        # normalize result column if exists
+        if "ftr" not in df.columns:
+            def compute_ftr(row):
+                try:
+                    if row["fthg"] > row["ftag"]:
+                        return "H"
+                    elif row["fthg"] < row["ftag"]:
+                        return "A"
+                    else:
+                        return "D"
+                except Exception:
+                    return None
+            df["ftr"] = df.apply(compute_ftr, axis=1)
+        # select normalized columns
+        df = df[[c for c in NORMAL_COLS if c in df.columns]]
+        all_rows.append(df)
+
+    if not all_rows:
+        print("No normalized dataframes produced.")
+        return
+
+    big = pd.concat(all_rows, ignore_index=True)
+    # drop rows with missing essential data
+    big = big.dropna(subset=["date", "home", "away"])
+    # write to sqlite
+    big.to_sql("matches", con=ENGINE, if_exists="replace", index=False)
+    print(f"Wrote {len(big)} matches to the database.")
+
+if __name__ == "__main__":
+    load_csvs_to_db()
+# db.py
+# Database helper functions: compute standings and simple queries.
+
+from sqlalchemy import create_engine, text
+import pandas as pd
+
+DB_URL = "sqlite:///football_stats.db"
+ENGINE = create_engine(DB_URL, connect_args={"check_same_thread": False})
+
+def get_matches_for_season(season):
+    q = text("SELECT * FROM matches WHERE season = :season")
+    df = pd.read_sql(q, ENGINE, params={"season": season})
+    return df
+
+def compute_standings(season):
+    df = get_matches_for_season(season)
+    if df.empty:
+        return pd.DataFrame()
+
+    teams = pd.unique(df[["home", "away"]].values.ravel("K"))
+    stats = {t: {"team": t, "played":0, "wins":0, "draws":0, "losses":0, "gf":0, "ga":0} for t in teams}
+
+    for _, r in df.iterrows():
+        h = r["home"]
+        a = r["away"]
+        try:
+            hg = int(r["fthg"])
+            ag = int(r["ftag"])
+        except Exception:
+            continue
+        stats[h]["played"] += 1
+        stats[a]["played"] += 1
+        stats[h]["gf"] += hg
+        stats[h]["ga"] += ag
+        stats[a]["gf"] += ag
+        stats[a]["ga"] += hg
+
+        if hg > ag:
+            stats[h]["wins"] += 1
+            stats[a]["losses"] += 1
+        elif hg < ag:
+            stats[a]["wins"] += 1
+            stats[h]["losses"] += 1
+        else:
+            stats[h]["draws"] += 1
+            stats[a]["draws"] += 1
+
+    rows = []
+    for t, s in stats.items():
+        points = s["wins"]*3 + s["draws"]*1
+        gd = s["gf"] - s["ga"]
+        rows.append({
+            "team": s["team"],
+            "played": s["played"],
+            "wins": s["wins"],
+            "draws": s["draws"],
+            "losses": s["losses"],
+            "gf": s["gf"],
+            "ga": s["ga"],
+            "gd": gd,
+            "points": points
+        })
+
+    standings = pd.DataFrame(rows)
+    standings = standings.sort_values(by=["points", "gd", "gf"], ascending=[False, False, False]).reset_index(drop=True)
+    standings.index += 1  # 1-based rank
+    return standings
+
+def get_available_seasons():
+    q = text("SELECT DISTINCT season FROM matches ORDER BY season")
+    df = pd.read_sql(q, ENGINE)
+    return df["season"].tolist()
+# api.py
+# FastAPI app exposing endpoints for seasons, standings and club time-series.
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from db import compute_standings, get_matches_for_season, get_available_seasons
+import pandas as pd
+
+app = FastAPI(title="Football Stats API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET","POST","OPTIONS"],
+    allow_headers=["*"],
+)
+
+@app.get("/seasons")
+def seasons():
+    s = get_available_seasons()
+    return {"seasons": s}
+
+@app.get("/standings/{season}")
+def standings(season: str):
+    df = compute_standings(season)
+    if df.empty:
+        raise HTTPException(status_code=404, detail="Season not found or no matches for season.")
+    # convert to list of dicts including rank
+    result = []
+    for rank, row in df.reset_index().iterrows():
+        result.append({
+            "rank": int(row["index"]) if "index" in row and not pd.isna(row["index"]) else rank+1,
+            "team": row["team"],
+            "played": int(row["played"]),
+            "wins": int(row["wins"]),
+            "draws": int(row["draws"]),
+            "losses": int(row["losses"]),
+            "gf": int(row["gf"]),
+            "ga": int(row["ga"]),
+            "gd": int(row["gd"]),
+            "points": int(row["points"])
+        })
+    # fallback: just return df as dict if above fails
+    return {"season": season, "standings": result}
+
+@app.get("/club/{club_name}/points")
+def club_points_time_series(club_name: str):
+    # produce points per season for the given club across available seasons
+    seasons = get_available_seasons()
+    points_ts = []
+    for s in seasons:
+        df = compute_standings(s)
+        if df.empty:
+            continue
+        row = df[df["team"].str.lower() == club_name.lower()]
+        if not row.empty:
+            points_ts.append({"season": s, "points": int(row.iloc[0]["points"])})
+        else:
+            points_ts.append({"season": s, "points": 0})
+    if not points_ts:
+        raise HTTPException(status_code=404, detail="No data found for club or seasons.")
+    return {"club": club_name, "points_ts": points_ts}
+// App.js - minimal React example
+import React, { useEffect, useState } from "react";
+
+function App() {
+  const [seasons, setSeasons] = useState([]);
+  const [season, setSeason] = useState("");
+  const [standings, setStandings] = useState([]);
+  const [club, setClub] = useState("Manchester United");
+  const [pointsTS, setPointsTS] = useState([]);
+
+  useEffect(() => {
+    fetch("/seasons")
+      .then(r => r.json())
+      .then(data => {
+        setSeasons(data.seasons || []);
+        if (data.seasons && data.seasons.length > 0) {
+          setSeason(data.seasons[data.seasons.length - 1]); // latest
+        }
+      })
+      .catch(err => console.error(err));
+  }, []);
+
+  useEffect(() => {
+    if (!season) return;
+    fetch(`/standings/${encodeURIComponent(season)}`)
+      .then(r => r.json())
+      .then(data => setStandings(data.standings || []))
+      .catch(err => console.error(err));
+  }, [season]);
+
+  useEffect(() => {
+    if (!club) return;
+    fetch(`/club/${encodeURIComponent(club)}/points`)
+      .then(r => r.json())
+      .then(data => setPointsTS(data.points_ts || []))
+      .catch(err => console.error(err));
+  }, [club]);
+
+  return (
+    <div style={{ padding: 20, fontFamily: "Arial" }}>
+      <h1>Football Stats (MVP)</h1>
+
+      <div>
+        <label>Select season: </label>
+        <select value={season} onChange={e => setSeason(e.target.value)}>
+          {seasons.map(s => <option key={s} value={s}>{s}</option>)}
+        </select>
+      </div>
+
+      <h2>Standings — {season}</h2>
+      <table border="1" cellPadding="6">
+        <thead>
+          <tr>
+            <th>Rank</th><th>Team</th><th>Pts</th><th>GD</th><th>GF</th><th>GA</th>
+          </tr>
+        </thead>
+        <tbody>
+          {standings.map((r, idx) => (
+            <tr key={idx}>
+              <td>{r.rank}</td>
+              <td>{r.team}</td>
+              <td>{r.points}</td>
+              <td>{r.gd}</td>
+              <td>{r.gf}</td>
+              <td>{r.ga}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      <h2>Club points over seasons</h2>
+      <div>
+        <label>Club: </label>
+        <input value={club} onChange={e => setClub(e.target.value)} />
+      </div>
+      <ul>
+        {pointsTS.map((p, i) => <li key={i}>{p.season}: {p.points} pts</li>)}
+      </ul>
+    </div>
+  );
+}
+
+export default App;
+# Football Stats MVP
+
+Simple MVP that loads match CSVs, computes standings per season and exposes an API and tiny React frontend.
+
+## Project layout
+- data/           -> place your CSV files here (one or many .csv)
+- etl.py
+- db.py
+- api.py
+- frontend/       -> React app (create-react-app or your own structure)
+
+## Quick start (Python backend)
+
+1. Install dependencies:
+   pip install -r requirements.txt
+
+2. Place CSV files into ./data. Files from football-data.co.uk or Kaggle are fine.
+   Example filenames: 2000.csv, 2001.csv, epl_2005.csv etc.
+
+3. Run ETL to populate SQLite:
+   python etl.py
+
+   This creates `football_stats.db` with table `matches`.
+
+4. Run API:
+   uvicorn api:app --reload --host 0.0.0.0 --port 8000
+
+   Endpoints:
+   - GET /seasons
+   - GET /standings/{season}
+   - GET /club/{club_name}/points
+
+## Frontend
+You can serve the React frontend from a simple dev server. If you use create-react-app:
+- Put the frontend code under `frontend/src/App.js`.
+- In production you might build and serve static files or run frontend via Replit.
+
+Make sure the frontend proxies API calls to backend (or host both on same origin).
+
+## Notes
+- The ETL uses simple normalization; for different CSV schemas add mappings in `COMMON_COLS`.
+- For player-level stats you will need player datasets (Kaggle, FBref) and additional parsing.
+- For Replit, push this repository to GitHub and import into Replit. Run `python etl.py` then start `uvicorn`.
